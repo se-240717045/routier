@@ -67,7 +67,8 @@ function sessionFromUser(user) {
 }
 
 function authErrorTr(err) {
-  const msg = (err && err.message) || '';
+  const msg = [err?.code, err?.message].filter(Boolean).join(' ');
+  if (/access_denied|cancel|denied|user_rejected/i.test(msg)) return 'Google ile giriş iptal edildi. Tekrar deneyebilirsin.';
   if (/Invalid login credentials/i.test(msg)) return 'E-posta veya şifre hatalı.';
   if (/Email not confirmed/i.test(msg)) return 'E-posta adresin henüz onaylanmadı. Gelen kutunu kontrol et.';
   if (/already registered|already exists/i.test(msg)) return 'Bu e-posta ile zaten bir hesap var. Giriş yapmayı dene.';
@@ -81,17 +82,27 @@ function authErrorTr(err) {
 
 /* Veri katmanı: tüm çağrılar Supabase'e gider; hata olursa yerel kopya korunur */
 const vehicleFromRow = (r) => ({ id: r.id, brand: r.brand, model: r.model, year: r.year, fuelType: r.fuel_type, consumption: Number(r.consumption), price: Number(r.fuel_price) });
+async function loadTrips(userId) {
+  const data = [];
+  for (let start = 0; ; start += 500) {
+    const page = await supabase.from('trips').select('*').eq('user_id', userId)
+      .order('created_at', { ascending: false }).order('id').range(start, start + 499);
+    if (page.error) return page;
+    data.push(...page.data);
+    if (page.data.length < 500) return { data, error: null };
+  }
+}
 const cloud = {
   async loadAll(userId) {
     const [prof, veh, trp] = await Promise.all([
       supabase.from('profiles').select('active_vehicle_id, settings').eq('id', userId).maybeSingle(),
-      supabase.from('vehicles').select('*').order('created_at', { ascending: true }),
-      supabase.from('trips').select('*').order('created_at', { ascending: false }).limit(50),
+      supabase.from('vehicles').select('*').eq('user_id', userId).order('created_at', { ascending: true }),
+      loadTrips(userId),
     ]);
-    if (veh.error) throw veh.error;
+    if (prof.error || veh.error || trp.error) throw prof.error || veh.error || trp.error;
     const list = (veh.data || []).map(vehicleFromRow);
     const activeId = prof.data && list.some((v) => v.id === prof.data.active_vehicle_id) ? prof.data.active_vehicle_id : (list[0] ? list[0].id : null);
-    const trips = (trp.data || []).map((t) => ({ id: t.id, dest: t.destination, km: Number(t.distance_km), min: t.duration_min, cost: Number(t.cost), amount: Number(t.fuel_amount), unit: t.fuel_unit, saved: Number(t.saved), completed: t.completed }));
+    const trips = (trp.data || []).map((t) => ({ id: t.id, dest: t.destination, km: Number(t.distance_km), min: t.duration_min, cost: Number(t.cost), amount: Number(t.fuel_amount), unit: t.fuel_unit, saved: Number(t.saved), completed: t.completed, createdAt: t.created_at }));
     return { garage: { list, activeId }, trips, settings: prof.data ? prof.data.settings : null };
   },
   async addVehicle(userId, v) {
@@ -478,10 +489,7 @@ async function findStops(kind, baseCoords, from, to) {
   }
 }
 
-const WEEK = [
-  { d: 'Pzt', v: 142 }, { d: 'Sal', v: 96 }, { d: 'Çar', v: 188 }, { d: 'Per', v: 121 },
-  { d: 'Cum', v: 214 }, { d: 'Cmt', v: 78 }, { d: 'Paz', v: 54 },
-];
+const WEEK_DAYS = ['Pzt', 'Sal', 'Çar', 'Per', 'Cum', 'Cmt', 'Paz'];
 
 /* ----------------------------- Yardımcılar ----------------------------- */
 const fmt = (n, d = 2) => Number(n || 0).toLocaleString('tr-TR', { minimumFractionDigits: d, maximumFractionDigits: d });
@@ -630,7 +638,7 @@ function Field({ icon: Icon, right, ...props }) {
   );
 }
 
-function AuthScreen({ onAuth }) {
+function AuthScreen({ initialError = "" }) {
   const online = !!supabase;
   const [mode, setMode] = useState('register');
   const [first, setFirst] = useState('');
@@ -638,15 +646,46 @@ function AuthScreen({ onAuth }) {
   const [email, setEmail] = useState('');
   const [pass, setPass] = useState('');
   const [show, setShow] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(initialError);
+  useEffect(() => { if (initialError) setError(initialError); }, [initialError]);
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => {
+  if (!supabase) return;
 
-  const finish = (s) => {
-    setBusy(true);
-    setTimeout(() => onAuth(s), 450);
+  let active = true;
+
+  const checkGoogleReturn = async () => {
+    if (sessionStorage.getItem('routier_google_pending') !== '1') {
+      return;
+    }
+
+    const { data, error } = await supabase.auth.getSession();
+
+    if (!active) return;
+
+    sessionStorage.removeItem('routier_google_pending');
+
+    if (error || !data?.session) {
+      setBusy(false);
+      setError(
+        'Google ile giriş tamamlanamadı veya iptal edildi. Tekrar deneyebilirsiniz.'
+      );
+    }
   };
+
+  checkGoogleReturn();
+
+  window.addEventListener('pageshow', checkGoogleReturn);
+
+  return () => {
+    active = false;
+    window.removeEventListener('pageshow', checkGoogleReturn);
+  };
+}, []);
+
+
 
   // Supabase: oturum açıldığında App, onAuthStateChange ile devralır
   const run = async (fn) => {
@@ -661,16 +700,37 @@ function AuthScreen({ onAuth }) {
       setBusy(false);
     }
   };
-  const social = (provider, mock) => {
-    if (!online) { finish(mock); return; }
-    run(async () => {
-      const { error: err } = await supabase.auth.signInWithOAuth({ provider, options: { redirectTo: redirectUrl() } });
-      if (err) throw err;
-      setBusy(true); // sağlayıcının sayfasına yönlendiriliyor
+  const social = (provider) => {
+  if (!online) {
+    setError('Kimlik doğrulama sunucusu yapılandırılmamış.');
+    return;
+  }
+
+  run(async () => {
+    if (provider === 'google') {
+      sessionStorage.setItem('routier_google_pending', '1');
+    }
+
+    const { error: err } = await supabase.auth.signInWithOAuth({
+      provider,
+      options: {
+        redirectTo: redirectUrl(),
+        ...(provider === 'google'
+          ? { queryParams: { prompt: 'select_account' } }
+          : {})
+      }
     });
-  };
+
+    if (err) {
+      sessionStorage.removeItem('routier_google_pending');
+      throw err;
+    }
+
+    setBusy(true);
+  });
+};
   const guest = () => {
-    if (!online) { finish({ id: 'guest', name: 'Misafir Sürücü', email: '', provider: 'guest' }); return; }
+    if (!online) { setError('Kimlik doğrulama sunucusu yapılandırılmamış.'); return; }
     run(async () => {
       const { error: err } = await supabase.auth.signInAnonymously({ options: { data: { full_name: 'Misafir Sürücü' } } });
       if (err) throw err;
@@ -679,7 +739,7 @@ function AuthScreen({ onAuth }) {
   const forgot = () => {
     const mail = email.trim().toLowerCase();
     if (!/^\S+@\S+\.\S+$/.test(mail)) { setInfo(''); setError('Önce e-posta adresini yaz.'); return; }
-    if (!online) { setInfo(`Sıfırlama bağlantısı ${mail} adresine gönderildi.`); return; }
+    if (!online) { setError('Kimlik doğrulama sunucusu yapılandırılmamış.'); return; }
     run(async () => {
       const { error: err } = await supabase.auth.resetPasswordForEmail(mail, { redirectTo: redirectUrl() });
       if (err) throw err;
@@ -689,6 +749,7 @@ function AuthScreen({ onAuth }) {
 
   const submit = (e) => {
     e.preventDefault();
+    if (!online) { setError('Kimlik doğrulama sunucusu yapılandırılmamış.'); return; }
     setError('');
     const mail = email.trim().toLowerCase();
     if (mode === 'register') {
@@ -709,10 +770,7 @@ function AuthScreen({ onAuth }) {
         });
         return undefined;
       }
-      const users = store.get('routier_users', {});
-      users[mail] = { first: first.trim(), last: last.trim() };
-      store.set('routier_users', users);
-      finish({ id: mail, name: `${first.trim()} ${last.trim()}`, email: mail, provider: 'email' });
+
     } else {
       if (!/^\S+@\S+\.\S+$/.test(mail)) return setError('Geçerli bir e-posta adresi girin.');
       if (pass.length < 6) return setError('Şifre en az 6 karakter olmalı.');
@@ -723,10 +781,7 @@ function AuthScreen({ onAuth }) {
         });
         return undefined;
       }
-      const users = store.get('routier_users', {});
-      const u = users[mail];
-      const derived = mail.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (m) => m.toLocaleUpperCase('tr-TR'));
-      finish({ id: mail, name: u ? `${u.first} ${u.last}` : derived, email: mail, provider: 'email' });
+
     }
     return undefined;
   };
@@ -793,11 +848,11 @@ function AuthScreen({ onAuth }) {
         </div>
 
         <div className="space-y-3">
-          <button type="button" disabled={busy} onClick={() => social('google', { id: 'google-user', name: 'Google Kullanıcısı', email: 'kullanici@gmail.com', provider: 'google' })}
+          <button type="button" disabled={busy} onClick={() => social('google')}
             className="flex h-[52px] w-full items-center justify-center gap-3 rounded-2xl border border-[#ECEEF2] bg-white text-[15px] font-semibold text-[#1E2022] transition hover:bg-[#FAFAFA]">
             <GoogleLogo /> Google ile Devam Et
           </button>
-          <button type="button" disabled={busy} onClick={() => social('apple', { id: 'apple-user', name: 'Apple Kullanıcısı', email: 'kullanici@icloud.com', provider: 'apple' })}
+          <button type="button" disabled={busy} onClick={() => social('apple')}
             className="flex h-[52px] w-full items-center justify-center gap-3 rounded-2xl border border-[#ECEEF2] bg-white text-[15px] font-semibold text-[#1E2022] transition hover:bg-[#FAFAFA]">
             <AppleLogo /> Apple ile Devam Et
           </button>
@@ -2105,10 +2160,20 @@ function GarageScreen({ garage, onAdd, onActivate, onDelete, onPrice }) {
 /* ---------- Profil ---------- */
 function ProfileScreen({ sync, session, vehicle, trips, settings, setSettings, onLogout, onGarage }) {
   const initials = session.name.split(' ').filter(Boolean).map((w) => w[0]).slice(0, 2).join('').toLocaleUpperCase('tr-TR');
-  const monthSaved = 286.4 + trips.reduce((s, t) => s + (t.saved || 0), 0);
-  const monthSpent = 1842.5 + trips.reduce((s, t) => s + (t.cost || 0), 0);
-  const max = Math.max(...WEEK.map((w) => w.v));
-  const today = (new Date().getDay() + 6) % 7;
+  const now = new Date();
+  const today = (now.getDay() + 6) % 7;
+  const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - today);
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+  const tripDate = (t) => new Date(t.createdAt || (typeof t.id === 'number' ? t.id : NaN));
+  const monthly = trips.filter(t => tripDate(t) >= monthStart && tripDate(t) <= now);
+  const monthSaved = monthly.reduce((s, t) => s + (t.saved || 0), 0);
+  const monthSpent = monthly.reduce((s, t) => s + (t.cost || 0), 0);
+  const WEEK = WEEK_DAYS.map((d, i) => {
+    const start = new Date(monday); start.setDate(start.getDate() + i);
+    const end = new Date(start); end.setDate(end.getDate() + 1);
+    return { d, v: trips.filter(t => tripDate(t) >= start && tripDate(t) < end).reduce((sum, t) => sum + (t.cost || 0), 0) };
+  });
+  const max = Math.max(1, ...WEEK.map(w => w.v));
   const rows = [
     { k: 'voice', icon: Volume2, label: 'Sesli Yönlendirme' },
     { k: 'notify', icon: Bell, label: 'Fiyat ve Trafik Bildirimleri' },
@@ -2141,12 +2206,12 @@ function ProfileScreen({ sync, session, vehicle, trips, settings, setSettings, o
       <div className="mx-5 mt-4 rounded-3xl border border-[#FFD8C7] bg-[#FFF1EB] p-5">
         <div className="flex items-center justify-between">
           <p className="text-[14px] font-bold text-[#E87344]">Aylık Tasarruf Özeti</p>
-          <span className="flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11.5px] font-bold text-[#10B981]"><TrendingDown size={13} />%14</span>
+          <span className="flex items-center gap-1 rounded-full bg-white px-2.5 py-1 text-[11.5px] font-bold text-[#10B981]"><TrendingDown size={13} />%{monthSpent + monthSaved > 0 ? Math.round((monthSaved / (monthSpent + monthSaved)) * 100) : 0}</span>
         </div>
         <p className="rt-num mt-2 text-[34px] font-extrabold leading-none text-[#1E2022]">{tl(monthSaved)}</p>
         <p className="mt-1 text-[13px] text-[#6B7280]">Eco-Rota tercihlerinizle bu ay tasarruf ettiniz</p>
         <div className="mt-4 grid grid-cols-3 gap-2">
-          {[['Sürüş', `${14 + trips.length}`], ['Mesafe', `${fmt1(412.6 + trips.reduce((s, t) => s + t.km, 0))} km`], ['Harcama', tl(monthSpent)]].map(([l, v]) => (
+          {[['Sürüş', `${monthly.length}`], ['Mesafe', `${fmt1(monthly.reduce((s, t) => s + t.km, 0))} km`], ['Harcama', tl(monthSpent)]].map(([l, v]) => (
             <div key={l} className="rounded-2xl bg-white/80 p-2.5">
               <p className="text-[11px] text-[#6B7280]">{l}</p>
               <p className="rt-num truncate text-[13.5px] font-bold text-[#1E2022]">{v}</p>
@@ -2163,13 +2228,13 @@ function ProfileScreen({ sync, session, vehicle, trips, settings, setSettings, o
         <div className="mt-4 flex h-[140px] items-end gap-2.5">
           {WEEK.map((w, i) => (
             <div key={w.d} className="flex h-full flex-1 flex-col items-center justify-end gap-1.5">
-              <span className="rt-num text-[10.5px] font-semibold text-[#6B7280]">{w.v}</span>
+              <span className="rt-num text-[10.5px] font-semibold text-[#6B7280]">{fmt(w.v)}</span>
               <div className={`w-full rounded-xl transition-all ${i === today ? 'bg-[#FF8A5B]' : 'bg-[#FFD8C7]'}`} style={{ height: `${(w.v / max) * 92}px` }} />
               <span className={`text-[11.5px] ${i === today ? 'font-bold text-[#E87344]' : 'text-[#9CA3AF]'}`}>{w.d}</span>
             </div>
           ))}
         </div>
-        <p className="mt-3 text-[11.5px] text-[#9CA3AF]">Tutarlar ₺ cinsindendir; örnek veridir.</p>
+        <p className="mt-3 text-[11.5px] text-[#9CA3AF]">Tutarlar ₺ cinsindendir; kayıtlı sürüşlerin tahmini maliyetidir.</p>
       </div>
 
       <div className="mx-5 mt-4 overflow-hidden rounded-3xl bg-white shadow-[0_8px_30px_rgba(0,0,0,0.04)]">
@@ -2202,20 +2267,18 @@ function ProfileScreen({ sync, session, vehicle, trips, settings, setSettings, o
 /* =========================================================================
    ANA UYGULAMA
    ========================================================================= */
-export default function App() {
-  const [session, setSession] = useState(() => store.get('routier_session', null));
-  const [garage, setGarage] = useState(() => {
-    const s = store.get('routier_session', null);
-    return s ? store.get(garageKey(s.id), { list: [], activeId: null }) : { list: [], activeId: null };
-  });
-  const [trips, setTrips] = useState(() => {
-    const s = store.get('routier_session', null);
-    return s ? store.get(tripsKey(s.id), []) : [];
-  });
-  const [settings, setSettings] = useState(() => store.get('routier_settings', { voice: true, notify: true, eco: true }));
+const defaultSettings = { voice: true, notify: true, eco: true };
+const personalKey = (id, key) => `routier_${key}_${id}`;
+
+function Workspace({ session, onLogout, recovery }) {
+  const [garage, setGarage] = useState(() => store.get(garageKey(session.id), { list: [], activeId: null }));
+  const [trips, setTrips] = useState(() => store.get(tripsKey(session.id), []));
+  const [settings, setSettings] = useState(() => store.get(personalKey(session.id, 'settings'), defaultSettings));
+  const [dataReady, setDataReady] = useState(false);
+  const [loadFinished, setLoadFinished] = useState(false);
   const [tab, setTab] = useState('map');
-  const [origin, setOrigin] = useState(() => store.get('routier_origin', DEMO_ORIGIN));
-  const [destination, setDestination] = useState(() => store.get('routier_dest', DEMO_WORK));
+  const [origin, setOrigin] = useState(() => store.get(personalKey(session.id, 'origin'), DEMO_ORIGIN));
+  const [destination, setDestination] = useState(() => store.get(personalKey(session.id, 'dest'), DEMO_WORK));
   const [selected, setSelected] = useState('eco');
   const [cands, setCands] = useState(DEMO_CANDIDATES);
   const [routeState, setRouteState] = useState('loading'); // loading | ok | offline
@@ -2223,7 +2286,7 @@ export default function App() {
   const [poi, setPoi] = useState({ kind: null, status: 'idle', items: [], offline: false });
   const [pick, setPick] = useState(null);
   const [sheetOpen, setSheetOpen] = useState(true);
-  const [modal, setModal] = useState(null); // 'add' | 'switch' | 'poi:fuel' | 'summary'
+  const [modal, setModal] = useState(recovery ? 'recovery' : null); // 'add' | 'switch' | 'poi:fuel' | 'summary'
   const [toast, setToast] = useState(null);
   const [stop, setStop] = useState(null);
   const [nav, setNav] = useState(null); // { progress }
@@ -2235,7 +2298,6 @@ export default function App() {
   const [messages, setMessages] = useState([]);
   const [sync, setSync] = useState(supabase ? 'idle' : 'local'); // local | idle | syncing | ok | error
   const [newPass, setNewPass] = useState('');
-  const loadedFor = useRef((() => { const st = store.get('routier_session', null); return st && !st.remote ? st.id : null; })());
 
   const home = settings.home || DEMO_HOME;
   const work = settings.work || DEMO_WORK;
@@ -2255,7 +2317,7 @@ export default function App() {
   }, []);
   useEffect(() => { if (session) store.set(garageKey(session.id), garage); }, [garage, session]);
   useEffect(() => { if (session) store.set(tripsKey(session.id), trips); }, [trips, session]);
-  useEffect(() => { store.set('routier_settings', settings); }, [settings]);
+  useEffect(() => { store.set(personalKey(session.id, 'settings'), settings); }, [settings]);
 
   const showToast = useCallback((t, kind = 'info') => {
     setToast({ t, kind, id: Date.now() });
@@ -2274,8 +2336,8 @@ export default function App() {
   }, [session?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ---- Başlangıç / varış kalıcılığı ---- */
-  useEffect(() => { store.set('routier_origin', origin); }, [origin]);
-  useEffect(() => { store.set('routier_dest', destination); }, [destination]);
+  useEffect(() => { store.set(personalKey(session.id, 'origin'), origin); }, [origin]);
+  useEffect(() => { store.set(personalKey(session.id, 'dest'), destination); }, [destination]);
 
   /* ---- Rota hesaplama: OSRM alternatifleri + otoyolsuz seçenek, durak varsa duraktan geçer ---- */
   useEffect(() => {
@@ -2307,87 +2369,29 @@ export default function App() {
   const fastTrip = calcTrip(routes.find((r) => r.id === 'fast'), vehicle);
   const ecoSaving = trip && fastTrip && selected !== 'fast' ? Math.max(0, fastTrip.cost - trip.cost) : 0;
 
-  /* ---- Oturum ---- */
-  const enterSession = useCallback((s) => {
-    const prev = store.get('routier_session', null);
-    store.set('routier_session', s);
-    setSession(s);
-    if (loadedFor.current === s.id) return;
-    loadedFor.current = s.id;
-    setGarage(store.get(garageKey(s.id), { list: [], activeId: null }));
-    setTrips(store.get(tripsKey(s.id), []));
-    setTab('map');
-    setStop(null);
-    setSelected(store.get('routier_settings', { eco: true }).eco ? 'eco' : 'fast');
-    if (!prev || prev.id !== s.id) setTimeout(() => showToast(`Hoş geldin, ${s.name.split(' ')[0]}!`, 'ok'), 120);
-    if (s.remote && supabase) {
-      setSync('syncing');
-      // onAuthStateChange içinden doğrudan Supabase çağrısı yapılmaz; bir sonraki tura bırakılır
-      setTimeout(async () => {
-        try {
-          const r = await cloud.loadAll(s.id);
-          setGarage(r.garage);
-          setTrips(r.trips);
-          if (r.settings && Object.keys(r.settings).length) setSettings((st) => ({ ...st, ...r.settings }));
-          setSync('ok');
-        } catch (e) {
-          setSync('error');
-          showToast('Bulut verisi alınamadı, cihazdaki kopya gösteriliyor', 'warn');
-        }
-      }, 0);
-    }
-  }, [showToast]);
-  const handleAuth = (s) => enterSession(s);
-
-  const clearLocalSession = useCallback(() => {
-    store.del('routier_session');
-    loadedFor.current = null;
-    setSession(null);
-    setGarage({ list: [], activeId: null });
-    setTrips([]);
-    setNav(null);
-    setModal(null);
-    setStop(null);
-    setTab('map');
-  }, []);
-
-  /* ---- Supabase oturum dinleyicisi (e-posta, Google, Apple, misafir) ---- */
   useEffect(() => {
-    if (!supabase) return undefined;
     let alive = true;
-    try {
-      const url = new URL(window.location.href);
-      const hash = new URLSearchParams(url.hash.replace(/^#/, ''));
-      const errDesc = url.searchParams.get('error_description') || hash.get('error_description');
-      if (errDesc) setTimeout(() => showToast(decodeURIComponent(errDesc.replace(/\+/g, ' ')), 'warn'), 300);
-    } catch (e) { /* yok say */ }
-    const cleanUrl = () => {
-      try {
-        if (/[?&](code|error)=|#(access_token|error)/.test(window.location.href)) window.history.replaceState(null, '', redirectUrl());
-      } catch (e) { /* yok say */ }
-    };
-    const apply = (sb) => {
+    setSync('syncing');
+    cloud.loadAll(session.id).then(r => {
       if (!alive) return;
-      if (sb && sb.user) {
-        enterSession(sessionFromUser(sb.user));
-        cleanUrl();
-      } else {
-        const cur = store.get('routier_session', null);
-        if (cur && cur.remote) clearLocalSession();
-      }
-    };
-    supabase.auth.getSession().then(({ data }) => apply(data.session)).catch(() => {});
-    const { data: sub } = supabase.auth.onAuthStateChange((event, sb) => {
-      if (event === 'PASSWORD_RECOVERY') { setModal('recovery'); return; }
-      if (event === 'SIGNED_IN' || event === 'USER_UPDATED') apply(sb);
-      if (event === 'SIGNED_OUT') apply(null);
+      setGarage(r.garage); setTrips(r.trips);
+      const next = { ...defaultSettings, ...(r.settings || {}) };
+      setSettings(next); setSelected(next.eco ? 'eco' : 'fast');
+      setSync('ok'); setDataReady(true); setLoadFinished(true);
+    }).catch(() => {
+      if (!alive) return;
+      setSync('error'); setLoadFinished(true);
+      showToast('Bulut verisi alınamadı. Cihazdaki kendi kopyan gösteriliyor.', 'warn');
     });
-    return () => { alive = false; sub.subscription.unsubscribe(); };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const logout = () => {
-    if (session && session.remote && supabase) supabase.auth.signOut().catch(() => {});
-    clearLocalSession();
+    return () => { alive = false; };
+  }, [session.id, showToast]);
+  useEffect(() => { if (recovery) setModal('recovery'); }, [recovery]);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const logout = async () => {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try { await onLogout(); }
+    catch (e) { showToast('Çıkış yapılamadı. Tekrar dene.', 'warn'); setLoggingOut(false); }
   };
 
   /* ---- Bulut senkronu (hata olursa yerel kopya korunur) ---- */
@@ -2405,10 +2409,10 @@ export default function App() {
   const settingsFirst = useRef(true);
   useEffect(() => {
     if (settingsFirst.current) { settingsFirst.current = false; return undefined; }
-    if (!supabase || !session || !session.remote) return undefined;
+    if (!supabase || !session || !session.remote || !dataReady) return undefined;
     const tm = setTimeout(() => cloudSync(() => cloud.saveSettings(session.id, settings)), 600);
     return () => clearTimeout(tm);
-  }, [settings]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [settings, dataReady]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /* ---- Garaj işlemleri ---- */
   const addVehicle = (v) => {
@@ -2463,11 +2467,11 @@ export default function App() {
     const km = route.km * done;
     const t = calcTrip({ ...route, km }, vehicle);
     const ft = calcTrip({ ...routes.find((r) => r.id === 'fast'), km }, vehicle);
-    const rec = { id: Date.now(), dest: destination.name, km, min: Math.round(route.min * done), cost: t ? t.cost : 0, amount: t ? t.amount : 0, unit: t ? t.unit : 'L', saved: t && ft && selected !== 'fast' ? Math.max(0, ft.cost - t.cost) : 0, completed };
+    const rec = { id: Date.now(), createdAt: new Date().toISOString(), dest: destination.name, km, min: Math.round(route.min * done), cost: t ? t.cost : 0, amount: t ? t.amount : 0, unit: t ? t.unit : 'L', saved: t && ft && selected !== 'fast' ? Math.max(0, ft.cost - t.cost) : 0, completed };
     setNav(null);
     setSummary(rec);
     if (km > 0.05) {
-      setTrips((ts) => [rec, ...ts].slice(0, 50));
+      setTrips((ts) => [rec, ...ts]);
       cloudSync(() => cloud.addTrip(session.id, { ...rec, vehicleId: vehicle ? vehicle.id : null, routeType: selected }));
     }
     setModal('summary');
@@ -2596,7 +2600,9 @@ export default function App() {
     </div>
   );
 
-  if (!session) return frame(<AuthScreen onAuth={handleAuth} />);
+
+
+  if (!loadFinished) return frame(<div className="grid h-full place-items-center">Kullanıcı verileri yükleniyor…</div>);
 
   const tabs = [
     { k: 'map', label: 'Keşfet', icon: Compass },
@@ -2974,4 +2980,59 @@ export default function App() {
       )}
     </>,
   );
+}
+
+
+// Auth gate: no protected component is mounted until Supabase confirms a session.
+export default function App() {
+  const [session, setSession] = useState(null);
+  const [ready, setReady] = useState(false);
+  const [recovery, setRecovery] = useState(false);
+  const [error, setError] = useState(() => {
+    const url = new URL(window.location.href);
+    const hash = new URLSearchParams(url.hash.slice(1));
+    const code = url.searchParams.get('error_code') || url.searchParams.get('error') || hash.get('error_code') || hash.get('error');
+    const message = url.searchParams.get('error_description') || hash.get('error_description');
+    return code || message ? authErrorTr({ code, message }) : '';
+  });
+  useEffect(() => {
+    store.del('routier_session'); // legacy cached identity is never authentication
+    if (!supabase) { setReady(true); return; }
+    let alive = true;
+    const apply = (sb) => {
+      if (!alive) return;
+
+      if (sb?.user) {
+        sessionStorage.removeItem('routier_google_pending');
+      }
+
+      setSession(sb?.user ? sessionFromUser(sb.user) : null);
+      setReady(true);
+      if (!sb) setRecovery(false);
+    };
+    const { data } = supabase.auth.onAuthStateChange((event, sb) => {
+      if (event === 'PASSWORD_RECOVERY') setRecovery(true);
+      apply(sb);
+    });
+    supabase.auth.getSession().then(({data, error}) => {
+      if (!alive) return;
+      if (error) { setError(authErrorTr(error)); apply(null); }
+      else apply(data.session);
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('error') || url.searchParams.has('error_code') || url.searchParams.has('code') || /^#(?:error|access_token)/.test(url.hash)) window.history.replaceState(null, '', redirectUrl());
+    }).catch(() => { if (alive) { setError('Oturum doğrulanamadı. Tekrar giriş yap.'); apply(null); } });
+    return () => { alive = false; data.subscription.unsubscribe(); };
+  }, []);
+  const logout = async () => {
+    const { error } = await supabase.auth.signOut({ scope: 'local' });
+    if (error) throw error;
+    setSession(null); setRecovery(false); setError('');
+  };
+  if (ready && session) return <Workspace key={session.id} session={session} onLogout={logout} recovery={recovery} />;
+  return <div className="min-h-[100dvh] w-full bg-[#EFEBE7] sm:flex sm:items-center sm:justify-center sm:p-6" style={{fontFamily: "'Plus Jakarta Sans', Inter, system-ui, sans-serif"}}>
+    <GlobalStyles />
+    <div className="relative mx-auto h-[100dvh] w-full max-w-[430px] overflow-hidden bg-white text-[#1E2022] antialiased sm:h-[min(880px,calc(100dvh-48px))] sm:rounded-[44px] sm:shadow-[0_30px_80px_rgba(30,32,34,0.18)] sm:ring-[10px] sm:ring-[#1E2022]">
+      {ready ? <AuthScreen initialError={error} /> : <div className="grid h-full place-items-center">Oturum kontrol ediliyor…</div>}
+    </div>
+  </div>;
 }
