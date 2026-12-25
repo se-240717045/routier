@@ -852,10 +852,13 @@ function AuthScreen({ initialError = "" }) {
             className="flex h-[52px] w-full items-center justify-center gap-3 rounded-2xl border border-[#ECEEF2] bg-white text-[15px] font-semibold text-[#1E2022] transition hover:bg-[#FAFAFA]">
             <GoogleLogo /> Google ile Devam Et
           </button>
+          {/* Apple, Supabase panelinde etkinleştirilene kadar gizli: config.js içinde appleEnabled: true ile açılır */}
+          {CFG.appleEnabled === true && (
           <button type="button" disabled={busy} onClick={() => social('apple')}
             className="flex h-[52px] w-full items-center justify-center gap-3 rounded-2xl border border-[#ECEEF2] bg-white text-[15px] font-semibold text-[#1E2022] transition hover:bg-[#FAFAFA]">
             <AppleLogo /> Apple ile Devam Et
           </button>
+          )}
         </div>
 
         <button type="button" disabled={busy} onClick={guest}
